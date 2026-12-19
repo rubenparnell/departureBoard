@@ -5,7 +5,7 @@ from io import BytesIO
 import requests
 from PIL import Image
 
-from config import MODES, SettingsStore, load_config, load_fonts
+from config import CustomPagesStore, MODES, SettingsStore, load_config, load_fonts
 from display import create_display
 from mqtt_client import BoardMQTTClient
 from providers.messages import MessagesProvider
@@ -13,6 +13,7 @@ from providers.metro import MetroProvider
 from providers.weather import WeatherProvider
 from views.clock import render_clock
 from views.common import render_loading
+from views.dynamic import DynamicView
 from views.films import FilmsView
 from views.link import render_link
 from views.messages import render_messages
@@ -27,7 +28,8 @@ class DepartureBoardApp:
     def __init__(self):
         self.config = load_config()
         self.fonts = load_fonts()
-        self.settings_store = SettingsStore()
+        self.custom_pages_store = CustomPagesStore()
+        self.settings_store = SettingsStore(extra_modes_fn=self.custom_pages_store.slugs)
         self.display = create_display(mock=self.config.mock_display)
 
         self._mode_lock = threading.Lock()
@@ -43,6 +45,7 @@ class DepartureBoardApp:
 
         self.weather_views = WeatherViews(self.weather_provider)
         self.films_view = FilmsView()
+        self.dynamic_view = DynamicView()
 
         self.mqtt_client = BoardMQTTClient(
             config=self.config,
@@ -50,6 +53,7 @@ class DepartureBoardApp:
             messages_provider=self.messages_provider,
             update_event=self.update_event,
             on_command=self.handle_remote_command,
+            custom_pages_store=self.custom_pages_store,
         )
 
         self._last_frame_upload = 0.0
@@ -345,8 +349,39 @@ class DepartureBoardApp:
                 self.update_event.clear()
                 continue
 
+            else:
+                # Admin-created custom JSON page blueprint
+                custom_page = self.custom_pages_store.get_by_slug(mode)
+                self.display.led_on()
+                if mode_changed:
+                    image, ok = self._render_with_spinner(
+                        mode,
+                        lambda: self.dynamic_view.render(
+                            w, h, self.fonts, custom_page, settings, self.config.board_id
+                        ),
+                        label="Loading page...",
+                    )
+                    if not ok:
+                        continue
+                else:
+                    image = self.dynamic_view.render(
+                        w, h, self.fonts, custom_page, settings, self.config.board_id
+                    )
+                if image is not None:
+                    self._present_image(image, force_upload=mode_changed)
+                wait_time = float((custom_page or {}).get("refresh_seconds", 60))
+
             if self.update_event.wait(wait_time):
                 self.update_event.clear()
+
+    def _fetch_initial_manifest(self) -> None:
+        url = f"{self.config.dashboard_url}/api/pages/manifest"
+        try:
+            res = requests.get(url, timeout=5)
+            res.raise_for_status()
+            self.custom_pages_store.replace_manifest(res.json())
+        except Exception as exc:
+            print(f"Could not fetch initial pages manifest (using local cache): {exc}")
 
     def run(self) -> None:
         if not self.config.mock_display and not check_wifi():
@@ -356,6 +391,7 @@ class DepartureBoardApp:
 
         print("Wi-Fi connected.")
         self.metro_provider.fetch_stations()
+        self._fetch_initial_manifest()
 
         self.mqtt_client.start()
         if self.mqtt_client.wait_for_connection(timeout=10):

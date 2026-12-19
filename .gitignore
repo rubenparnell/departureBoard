@@ -1,5 +1,6 @@
 venv
 settings.json
+custom_pages.json
 .env
 test.*
 __pycache__/

@@ -17,12 +17,14 @@ class BoardMQTTClient:
         messages_provider: MessagesProvider,
         update_event: threading.Event,
         on_command=None,
+        custom_pages_store=None,
     ):
         self._config = config
         self._settings_store = settings_store
         self._messages_provider = messages_provider
         self._update_event = update_event
         self._on_command = on_command
+        self._custom_pages_store = custom_pages_store
         self._connected_event = threading.Event()
         self._client = None
 
@@ -30,6 +32,7 @@ class BoardMQTTClient:
         if rc == 0:
             print("Connected to MQTT broker")
             client.subscribe(f"boards/{self._config.board_id}/#")
+            client.subscribe("pages/manifest")
             self._connected_event.set()
         else:
             print(f"MQTT connection failed with result code {rc}")
@@ -71,6 +74,14 @@ class BoardMQTTClient:
                 self._on_command(payload)
             except Exception as exc:
                 print(f"Failed to handle MQTT command: {exc}")
+
+        elif msg.topic == "pages/manifest" and self._custom_pages_store is not None:
+            try:
+                payload = json.loads(msg.payload.decode("utf-8"))
+                self._custom_pages_store.replace_manifest(payload)
+                self._update_event.set()
+            except Exception as exc:
+                print(f"Failed to apply pages/manifest: {exc}")
 
     def start(self) -> None:
         client = mqtt.Client(

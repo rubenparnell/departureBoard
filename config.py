@@ -8,6 +8,7 @@ from PIL import ImageFont
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+CUSTOM_PAGES_FILE = os.path.join(BASE_DIR, "custom_pages.json")
 WEATHER_ICONS_FILE = os.path.join(BASE_DIR, "weather_icons.json")
 
 MODES = ["clock", "messages", "metro", "weather", "weather_graph", "films", "link", "off"]
@@ -120,24 +121,93 @@ def _parse_forecast_hours(value) -> list[int]:
     return list(DEFAULT_SETTINGS["forecast_hours"])
 
 
-def _parse_pages(value) -> list[str]:
+def _parse_pages(value, extra_valid: set[str] | None = None) -> list[str]:
     if not isinstance(value, list):
         return list(MODES)
+    allowed = set(MODES)
+    if extra_valid:
+        allowed.update(extra_valid)
     parsed: list[str] = []
     for item in value:
         mode = str(item).strip()
-        if mode in MODES and mode not in parsed:
+        if mode in allowed and mode not in parsed:
             parsed.append(mode)
     return parsed or list(MODES)
+
+
+class CustomPagesStore:
+    """Thread-safe store for admin-published JSON custom page definitions."""
+
+    def __init__(self, path: str = CUSTOM_PAGES_FILE):
+        self._path = path
+        self._lock = threading.Lock()
+        self._manifest = self._load_or_init()
+
+    def _load_or_init(self) -> dict:
+        if not os.path.exists(self._path):
+            return {"version": 0, "pages": []}
+        try:
+            with open(self._path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("pages"), list):
+                return {"version": int(data.get("version", 0)), "pages": data["pages"]}
+        except Exception as exc:
+            print(f"Failed to read {self._path}: {exc}")
+        return {"version": 0, "pages": []}
+
+    def _write_atomic(self, data: dict) -> None:
+        directory = os.path.dirname(self._path) or "."
+        fd, tmp_path = tempfile.mkstemp(prefix=".pages_", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                json.dump(data, tmp_file, indent=2)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, self._path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+
+    def replace_manifest(self, manifest: dict) -> None:
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("pages"), list):
+            return
+        normalized = {
+            "version": int(manifest.get("version", 0)),
+            "pages": [p for p in manifest["pages"] if isinstance(p, dict) and p.get("slug")],
+        }
+        with self._lock:
+            self._write_atomic(normalized)
+            self._manifest = normalized
+        print(f"Updated custom pages manifest (v{normalized['version']}, {len(normalized['pages'])} page(s))")
+
+    def get_all(self) -> list[dict]:
+        with self._lock:
+            return list(self._manifest.get("pages", []))
+
+    def get_by_slug(self, slug: str) -> dict | None:
+        with self._lock:
+            for page in self._manifest.get("pages", []):
+                if page.get("slug") == slug:
+                    return dict(page)
+        return None
+
+    def slugs(self) -> set[str]:
+        with self._lock:
+            return {p["slug"] for p in self._manifest.get("pages", []) if p.get("slug")}
 
 
 class SettingsStore:
     """Thread-safe wrapper around settings.json with atomic disk writes."""
 
-    def __init__(self, path: str = SETTINGS_FILE):
+    def __init__(self, path: str = SETTINGS_FILE, extra_modes_fn=None):
         self._path = path
+        self._extra_modes_fn = extra_modes_fn
         self._lock = threading.Lock()
         self._settings = self._load_or_init()
+
+    def _extra_modes(self) -> set[str]:
+        return self._extra_modes_fn() if self._extra_modes_fn else set()
 
     def _load_or_init(self) -> dict:
         if not os.path.exists(self._path):
@@ -149,7 +219,7 @@ class SettingsStore:
             merged = dict(DEFAULT_SETTINGS)
             merged.update(data)
             merged["forecast_hours"] = _parse_forecast_hours(merged.get("forecast_hours"))
-            merged["pages"] = _parse_pages(merged.get("pages"))
+            merged["pages"] = _parse_pages(merged.get("pages"), self._extra_modes())
             return merged
         except Exception as exc:
             print(f"Failed to read {self._path}, resetting to defaults: {exc}")
@@ -192,7 +262,7 @@ class SettingsStore:
                 updated["forecast_hours"] = _parse_forecast_hours(kwargs["forecast_hours"])
 
             if "pages" in kwargs and kwargs["pages"] is not None:
-                updated["pages"] = _parse_pages(kwargs["pages"])
+                updated["pages"] = _parse_pages(kwargs["pages"], self._extra_modes())
 
             self._write_atomic(updated)
             self._settings = updated
