@@ -81,7 +81,7 @@ If `.local` (mDNS) doesn't resolve on your network:
 5. **Run manually (requires root for `rpi-rgb-led-matrix` GPIO access):**
 
    ```bash
-   sudo ./venv/bin/python main.py
+   sudo /venv/bin/python main.py
    ```
 6. **Install as a `systemd` service (auto-start on boot & auto-restart on crash):**
    Edit paths in `departure-board.service` if your repo is not in `/home/pi/departureBoard`, then:

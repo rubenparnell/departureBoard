@@ -8,6 +8,7 @@ from providers.messages import MessagesProvider
 from providers.metro import MetroProvider
 from providers.weather import WeatherProvider
 from views.clock import render_clock
+from views.common import render_loading
 from views.films import FilmsView
 from views.link import render_link
 from views.messages import render_messages
@@ -59,6 +60,50 @@ class DepartureBoardApp:
         print(f"Switched to mode: {mode_name}")
         self.update_event.set()
 
+    def _render_with_spinner(self, mode: str, render_fn, label: str = "Loading...", grace_seconds: float = 0.2):
+        """
+        Run a potentially blocking render_fn in a worker thread. If it takes longer
+        than grace_seconds, animate a loading spinner on the matrix until it finishes
+        or the user switches modes.
+        """
+        done = threading.Event()
+        result: dict = {"value": None, "error": None}
+
+        def worker():
+            try:
+                result["value"] = render_fn()
+            except Exception as exc:
+                result["error"] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+        # Fast/cached renders finish within grace_seconds without flashing a spinner
+        if done.wait(timeout=grace_seconds):
+            if result["error"]:
+                print(f"Render error in {mode}: {result['error']}")
+                return None, False
+            return result["value"], True
+
+        w, h = self.display.width, self.display.height
+        frame = 0
+        while not done.is_set():
+            if self.get_current_mode() != mode:
+                return None, False
+            spinner = render_loading(w, h, self.fonts, label=label, frame=frame)
+            self.display.set_image(spinner)
+            frame += 1
+            done.wait(timeout=0.09)
+
+        if self.get_current_mode() != mode:
+            return None, False
+        if result["error"]:
+            print(f"Render error in {mode}: {result['error']}")
+            return None, False
+        return result["value"], True
+
     def show_board(self) -> None:
         scroll_offset = 0
         page_counter = 0
@@ -68,8 +113,9 @@ class DepartureBoardApp:
         while True:
             self.display.brightness = 100
             mode = self.get_current_mode()
+            mode_changed = mode != previous_mode
 
-            if mode != previous_mode:
+            if mode_changed:
                 self.mqtt_client.publish_status(mode)
                 previous_mode = mode
                 scroll_offset = 0
@@ -82,28 +128,64 @@ class DepartureBoardApp:
 
             if mode == "metro":
                 self.display.led_on()
-                image = render_metro(w, h, self.fonts, settings, self.metro_provider)
+                if mode_changed:
+                    image, ok = self._render_with_spinner(
+                        mode,
+                        lambda: render_metro(w, h, self.fonts, settings, self.metro_provider),
+                        label="Loading metro...",
+                    )
+                    if not ok:
+                        continue
+                else:
+                    image = render_metro(w, h, self.fonts, settings, self.metro_provider)
                 if image is not None:
                     self.display.set_image(image)
                 wait_time = 30.0
 
             elif mode == "weather":
                 self.display.led_on()
-                image = self.weather_views.render_forecast(w, h, self.fonts, settings)
+                if mode_changed:
+                    image, ok = self._render_with_spinner(
+                        mode,
+                        lambda: self.weather_views.render_forecast(w, h, self.fonts, settings),
+                        label="Loading weather...",
+                    )
+                    if not ok:
+                        continue
+                else:
+                    image = self.weather_views.render_forecast(w, h, self.fonts, settings)
                 if image is not None:
                     self.display.set_image(image)
                 wait_time = 30.0
 
             elif mode == "weather_graph":
                 self.display.led_on()
-                image = self.weather_views.render_graph(w, h, self.fonts, settings)
+                if mode_changed:
+                    image, ok = self._render_with_spinner(
+                        mode,
+                        lambda: self.weather_views.render_graph(w, h, self.fonts, settings),
+                        label="Loading graph...",
+                    )
+                    if not ok:
+                        continue
+                else:
+                    image = self.weather_views.render_graph(w, h, self.fonts, settings)
                 if image is not None:
                     self.display.set_image(image)
                 wait_time = 30.0
 
             elif mode == "films":
                 self.display.led_on()
-                image = self.films_view.render(w, h, self.fonts, scroll_offset=scroll_offset, page=page)
+                if mode_changed:
+                    image, ok = self._render_with_spinner(
+                        mode,
+                        lambda: self.films_view.render(w, h, self.fonts, scroll_offset=scroll_offset, page=page),
+                        label="Loading films...",
+                    )
+                    if not ok:
+                        continue
+                else:
+                    image = self.films_view.render(w, h, self.fonts, scroll_offset=scroll_offset, page=page)
                 if image is not None:
                     self.display.set_image(image)
 
@@ -127,7 +209,17 @@ class DepartureBoardApp:
             elif mode == "messages":
                 self.display.brightness = 100
                 self.display.led_on()
-                image, has_more = render_messages(w, h, self.fonts, self.messages_provider, page=page)
+                if mode_changed:
+                    rendered, ok = self._render_with_spinner(
+                        mode,
+                        lambda: render_messages(w, h, self.fonts, self.messages_provider, page=page),
+                        label="Loading msgs...",
+                    )
+                    if not ok or rendered is None:
+                        continue
+                    image, has_more = rendered
+                else:
+                    image, has_more = render_messages(w, h, self.fonts, self.messages_provider, page=page)
                 if image is not None:
                     self.display.set_image(image)
 
