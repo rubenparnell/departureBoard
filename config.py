@@ -1,0 +1,182 @@
+import json
+import os
+import tempfile
+import threading
+from dataclasses import dataclass
+from dotenv import load_dotenv
+from PIL import ImageFont
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+WEATHER_ICONS_FILE = os.path.join(BASE_DIR, "weather_icons.json")
+
+MODES = ["clock", "messages", "metro", "weather", "weather_graph", "films", "link", "off"]
+
+DEFAULT_SETTINGS = {
+    "station1": "TYN",
+    "platform1": "1",
+    "station2": "TYN",
+    "platform2": "2",
+    "lat": 0.0,
+    "lon": 0.0,
+    "forecast_hours": [9, 12, 15, 18],
+}
+
+# Colours
+PRIMARY_COLOUR = (246, 115, 25)
+SECONDARY_COLOUR = (6, 234, 49)
+RAIN_COLOUR = (33, 227, 253)
+TEMP_COLOUR = (252, 238, 70)
+UV_COLOUR = (253, 72, 34)
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    mqtt_broker: str
+    mqtt_port: int
+    board_id: str
+    mqtt_username: str
+    mqtt_password: str
+    dashboard_url: str
+    ap_ip: str
+    mock_display: bool
+
+
+def load_config() -> AppConfig:
+    load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+    required = ["MQTT_BROKER", "MQTT_PORT", "BOARD_ID", "MQTT_USERNAME", "MQTT_PASSWORD"]
+    missing = [key for key in required if not os.getenv(key)]
+    if missing:
+        raise RuntimeError(
+            f"Missing required environment variable(s) in .env: {', '.join(missing)}. "
+            "See .env.example for the expected format."
+        )
+
+    raw_port = os.getenv("MQTT_PORT", "").strip()
+    try:
+        mqtt_port = int(raw_port)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid MQTT_PORT value {raw_port!r}: must be an integer.") from exc
+
+    return AppConfig(
+        mqtt_broker=os.getenv("MQTT_BROKER", "").strip(),
+        mqtt_port=mqtt_port,
+        board_id=os.getenv("BOARD_ID", "").strip(),
+        mqtt_username=os.getenv("MQTT_USERNAME", "").strip(),
+        mqtt_password=os.getenv("MQTT_PASSWORD", "").strip(),
+        dashboard_url=os.getenv("DASHBOARD_URL", "https://dash.rubenp.com").rstrip("/"),
+        ap_ip=os.getenv("AP_IP", "192.168.4.1").strip(),
+        mock_display=os.getenv("MOCK_DISPLAY", "").strip().lower() in ("1", "true", "yes"),
+    )
+
+
+@dataclass(frozen=True)
+class Fonts:
+    regular: ImageFont.FreeTypeFont
+    regular_size: int
+    small: ImageFont.FreeTypeFont
+    small_height: int
+    large: ImageFont.FreeTypeFont
+    large_height: int
+
+
+def load_fonts() -> Fonts:
+    return Fonts(
+        regular=ImageFont.truetype(os.path.join(BASE_DIR, "5x8.bdf"), 8),
+        regular_size=8,
+        small=ImageFont.truetype(os.path.join(BASE_DIR, "4x6.bdf"), 6),
+        small_height=6,
+        large=ImageFont.truetype(os.path.join(BASE_DIR, "10x20.bdf"), 20),
+        large_height=20,
+    )
+
+
+def _parse_forecast_hours(value) -> list[int]:
+    if isinstance(value, list):
+        parsed = []
+        for item in value:
+            try:
+                hour = int(str(item).strip())
+                if 0 <= hour <= 23:
+                    parsed.append(hour)
+            except ValueError:
+                continue
+        return parsed or list(DEFAULT_SETTINGS["forecast_hours"])
+
+    if isinstance(value, str):
+        parsed = []
+        for item in value.split(","):
+            s = item.strip()
+            if s.isdigit():
+                hour = int(s)
+                if 0 <= hour <= 23:
+                    parsed.append(hour)
+        return parsed or list(DEFAULT_SETTINGS["forecast_hours"])
+
+    return list(DEFAULT_SETTINGS["forecast_hours"])
+
+
+class SettingsStore:
+    """Thread-safe wrapper around settings.json with atomic disk writes."""
+
+    def __init__(self, path: str = SETTINGS_FILE):
+        self._path = path
+        self._lock = threading.Lock()
+        self._settings = self._load_or_init()
+
+    def _load_or_init(self) -> dict:
+        if not os.path.exists(self._path):
+            self._write_atomic(DEFAULT_SETTINGS)
+            return dict(DEFAULT_SETTINGS)
+        try:
+            with open(self._path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            merged = dict(DEFAULT_SETTINGS)
+            merged.update(data)
+            merged["forecast_hours"] = _parse_forecast_hours(merged.get("forecast_hours"))
+            return merged
+        except Exception as exc:
+            print(f"Failed to read {self._path}, resetting to defaults: {exc}")
+            self._write_atomic(DEFAULT_SETTINGS)
+            return dict(DEFAULT_SETTINGS)
+
+    def _write_atomic(self, data: dict) -> None:
+        directory = os.path.dirname(self._path) or "."
+        fd, tmp_path = tempfile.mkstemp(prefix=".settings_", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                json.dump(data, tmp_file, indent=2)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, self._path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+
+    def get(self) -> dict:
+        with self._lock:
+            return dict(self._settings)
+
+    def update(self, **kwargs) -> dict:
+        with self._lock:
+            updated = dict(self._settings)
+            for key in ("station1", "platform1", "station2", "platform2"):
+                if key in kwargs and kwargs[key] is not None:
+                    updated[key] = str(kwargs[key])
+
+            for key in ("lat", "lon"):
+                if key in kwargs and kwargs[key] is not None:
+                    try:
+                        updated[key] = float(kwargs[key])
+                    except (TypeError, ValueError):
+                        pass
+
+            if "forecast_hours" in kwargs and kwargs["forecast_hours"] is not None:
+                updated["forecast_hours"] = _parse_forecast_hours(kwargs["forecast_hours"])
+
+            self._write_atomic(updated)
+            self._settings = updated
+            print(f"Saved settings: {updated}")
+            return dict(self._settings)

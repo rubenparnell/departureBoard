@@ -1,64 +1,81 @@
+import json
 import requests
 from bs4 import BeautifulSoup
-import json
 
-def get_jamjar_films():
+
+def _to_24h(time_str: str) -> str:
+    """Convert a 12-hour time string like '12:30 AM' or '7:15 PM' to 24-hour 'HH:MM'."""
+    cleaned = time_str.strip().upper()
+    if "PM" in cleaned:
+        parts = cleaned.replace("PM", "").strip().split(":")
+        if len(parts) == 2 and parts[0].isdigit():
+            hour = int(parts[0])
+            hour = 12 if hour == 12 else hour + 12
+            return f"{hour:02d}:{parts[1].strip()}"
+    elif "AM" in cleaned:
+        parts = cleaned.replace("AM", "").strip().split(":")
+        if len(parts) == 2 and parts[0].isdigit():
+            hour = int(parts[0])
+            hour = 0 if hour == 12 else hour
+            return f"{hour:02d}:{parts[1].strip()}"
+    return time_str.strip()
+
+
+def get_jamjar_films(timeout: int = 10):
     """
-    Scrapes the 'Now Playing' page of Jam Jar Cinema to extract movie details
-    from elements with the class 'movie-container'.
+    Scrapes the 'Now Playing' page of Jam Jar Cinema to extract movie titles
+    and their showtimes in 24-hour format.
     """
     url = "https://www.jamjarcinema.com/now-playing"
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/91.0.4472.124 Safari/537.36"
+        )
     }
 
     try:
-        # Send a GET request to the URL
-        response = requests.get(url, headers=headers)
-        response.raise_for_status()  # Raise an HTTPError for bad responses (4xx or 5xx)
+        response = requests.get(url, headers=headers, timeout=timeout)
+        response.raise_for_status()
 
-        # Parse the HTML content of the page
-        soup = BeautifulSoup(response.text, 'html.parser')
+        soup = BeautifulSoup(response.text, "html.parser")
+        app_container = soup.find("div", id="q-app")
+        if not app_container:
+            print("Jam Jar scraper: could not find #q-app container")
+            return None
 
-        movies = soup.find('div', id='q-app').find_all('a')
-
+        links = app_container.find_all("a")
         movie_data = {}
 
         i = 0
-        while i < len(movies)-1:
-            url1 = movies[i].get('href')
-            url2 = movies[i+1].get('href')
+        while i < len(links) - 1:
+            url1 = links[i].get("href") or ""
+            url2 = links[i + 1].get("href") or ""
 
             if "/movie/" in url1 and "/checkout/" in url2:
-                title = movies[i].get_text(strip=True)
-                movie_data[title] = []
+                title = links[i].get_text(strip=True)
+                movie_data.setdefault(title, [])
 
-                while "/checkout" in url2:
-                    time = movies[i+1].get_text(strip=True)
-                    if "PM" in time:
-                        time = time.replace("PM", "").split(":")
-                        if int(time[0]) == 12:
-                            time = f"12:{time[1]}"
-                        else:
-                            time = f"{int(time[0])+12}:{time[1]}"
-                    elif "AM" in time:
-                        time = time.replace("AM", "").split(":")
-                        time = f"{int(time[0]):02}:{time[1]}"
-                    movie_data[title].append(time)
+                while i + 1 < len(links):
+                    next_href = links[i + 1].get("href") or ""
+                    if "/checkout" not in next_href:
+                        break
+                    showtime = _to_24h(links[i + 1].get_text(strip=True))
+                    movie_data[title].append(showtime)
                     i += 1
-                    url2 = movies[i+1].get('href')
-
             else:
                 i += 1
 
         return movie_data
 
     except requests.exceptions.RequestException as e:
-        print(f"Error fetching the URL: {e}")
+        print(f"Error fetching Jam Jar Cinema URL: {e}")
         return None
     except Exception as e:
-        print(f"An unexpected error occurred: {e}")
+        print(f"An unexpected error occurred while scraping films: {e}")
         return None
+
 
 if __name__ == "__main__":
     print("Starting Jam Jar Cinema scraper...")
@@ -66,8 +83,6 @@ if __name__ == "__main__":
 
     if films:
         print(f"\nSuccessfully extracted {len(films)} movies:")
-        # Pretty print the extracted data
         print(json.dumps(films, indent=4))
     else:
         print("\nFailed to extract movie data.")
-
