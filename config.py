@@ -23,6 +23,8 @@ DEFAULT_SETTINGS = {
     "lon": 0.0,
     "forecast_hours": [9, 12, 15, 18],
     "pages": list(MODES),
+    "brightness": 100,
+    "flip_180": False,
 }
 
 # Colours
@@ -227,6 +229,11 @@ class SettingsStore:
             merged.update(data)
             merged["forecast_hours"] = _parse_forecast_hours(merged.get("forecast_hours"))
             merged["pages"] = _parse_pages(merged.get("pages"), self._extra_modes())
+            try:
+                merged["brightness"] = max(0, min(100, int(merged.get("brightness", 100))))
+            except (TypeError, ValueError):
+                merged["brightness"] = 100
+            merged["flip_180"] = bool(merged.get("flip_180", False))
             return merged
         except Exception as exc:
             print(f"Failed to read {self._path}, resetting to defaults: {exc}")
@@ -270,6 +277,19 @@ class SettingsStore:
 
             if "pages" in kwargs and kwargs["pages"] is not None:
                 updated["pages"] = _parse_pages(kwargs["pages"], self._extra_modes())
+
+            if "brightness" in kwargs and kwargs["brightness"] is not None:
+                try:
+                    updated["brightness"] = max(0, min(100, int(kwargs["brightness"])))
+                except (TypeError, ValueError):
+                    pass
+
+            if "flip_180" in kwargs and kwargs["flip_180"] is not None:
+                val = kwargs["flip_180"]
+                if isinstance(val, str):
+                    updated["flip_180"] = val.strip().lower() in ("1", "true", "yes", "on")
+                else:
+                    updated["flip_180"] = bool(val)
 
             self._write_atomic(updated)
             self._settings = updated

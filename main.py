@@ -110,6 +110,20 @@ class DepartureBoardApp:
         except Exception:
             pass
 
+    def _set_panel_image(self, image: Image.Image, settings: dict) -> None:
+        if settings.get("flip_180"):
+            rot_op = getattr(getattr(Image, "Transpose", Image), "ROTATE_180")
+            image = image.transpose(rot_op)
+        self.display.set_image(image)
+
+    @staticmethod
+    def _effective_brightness(page_brightness: int, settings: dict) -> int:
+        board_b = max(0, min(100, int(settings.get("brightness", 100))))
+        page_b = max(0, min(100, int(page_brightness)))
+        if board_b == 0 or page_b == 0:
+            return 0
+        return max(1, round(page_b * board_b / 100))
+
     def _fetch_scene_http_fallback(self, mode: str) -> None:
         url = f"{self.config.dashboard_url}/api/board/{self.config.board_id}/scene"
         try:
@@ -144,8 +158,9 @@ class DepartureBoardApp:
                 http_fallback_requested = False
 
             w, h = self.display.width, self.display.height
+            settings = self.settings_store.get()
             page_meta = self.custom_pages_store.get_by_slug(mode) or {}
-            if page_meta.get("screen_off"):
+            if page_meta.get("screen_off") or int(settings.get("brightness", 100)) == 0:
                 self.display.clear()
                 self.display.led_off()
                 self.update_event.wait()
@@ -156,13 +171,13 @@ class DepartureBoardApp:
 
             # While waiting for the VPS to push this page's scene, show spinner
             if scene is None:
-                self.display.brightness = 100
+                self.display.brightness = self._effective_brightness(100, settings)
                 self.display.led_on()
                 elapsed = time.time() - waiting_since
                 if elapsed >= 0.15:
                     short_label = str(page_meta.get("label", mode))[:10]
                     spinner = render_loading(w, h, self.fonts, label=f"Loading {short_label}...", frame=spinner_frame)
-                    self.display.set_image(spinner)
+                    self._set_panel_image(spinner, settings)
                     spinner_frame += 1
                 if elapsed >= 1.5 and not http_fallback_requested:
                     http_fallback_requested = True
@@ -179,12 +194,13 @@ class DepartureBoardApp:
                 self.update_event.clear()
                 continue
 
-            self.display.brightness = int(scene.get("brightness", page_meta.get("brightness", 100)))
+            raw_page_b = int(scene.get("brightness", page_meta.get("brightness", 100)))
+            self.display.brightness = self._effective_brightness(raw_page_b, settings)
             self.display.led_on()
 
             if kind == "frames" and frames:
                 current_frame = frames[page_idx % len(frames)]
-                self.display.set_image(current_frame)
+                self._set_panel_image(current_frame, settings)
                 page_idx = (page_idx + 1) % len(frames)
                 wait_time = float(scene.get("interval", 15.0))
 
@@ -192,7 +208,7 @@ class DepartureBoardApp:
                 pages = scene.get("pages") or [[]]
                 active_elements = pages[page_idx % len(pages)]
                 img = render_primitive_scene_page(w, h, self.fonts, active_elements, scroll_offset=scroll_offset)
-                self.display.set_image(img)
+                self._set_panel_image(img, settings)
                 self._upload_live_primitive_frame(img, force=mode_changed)
 
                 scroll_offset += 1

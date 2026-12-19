@@ -67,6 +67,8 @@ class BoardMQTTClient:
                     lon=payload.get("lon"),
                     forecast_hours=payload.get("forecast_hours"),
                     pages=payload.get("pages"),
+                    brightness=payload.get("brightness"),
+                    flip_180=payload.get("flip_180"),
                 )
                 self._update_event.set()
                 print("Settings updated from MQTT")
