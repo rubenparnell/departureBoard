@@ -106,8 +106,6 @@ class DepartureBoardApp:
             self.set_mode(str(payload["mode"]))
 
     def _upload_frame_async(self, image: Image.Image, force: bool = False) -> None:
-        if not self.config.board_api_key:
-            return
         now = time.time()
         with self._frame_lock:
             if self._frame_upload_in_flight:
@@ -127,6 +125,18 @@ class DepartureBoardApp:
                 self._frame_upload_in_flight = False
             return
 
+        # Fast path: publish directly over the existing persistent MQTT TLS connection
+        if self.mqtt_client.publish_frame(png_bytes):
+            with self._frame_lock:
+                self._frame_upload_in_flight = False
+            return
+
+        # Fallback: HTTP POST only if MQTT is unavailable and BOARD_API_KEY is configured
+        if not self.config.board_api_key:
+            with self._frame_lock:
+                self._frame_upload_in_flight = False
+            return
+
         def worker():
             try:
                 requests.post(
@@ -139,7 +149,7 @@ class DepartureBoardApp:
                     timeout=3,
                 )
             except Exception as exc:
-                print(f"Preview frame upload failed: {exc}")
+                print(f"Preview frame HTTP fallback failed: {exc}")
             finally:
                 with self._frame_lock:
                     self._frame_upload_in_flight = False

@@ -104,3 +104,14 @@ class BoardMQTTClient:
             self._client.publish(f"board/{self._config.board_id}/status", payload)
         except Exception as exc:
             print(f"Failed to publish MQTT status: {exc}")
+
+    def publish_frame(self, png_bytes: bytes) -> bool:
+        """Publish a tiny PNG frame over the already-open MQTT TLS connection."""
+        if not self._client or not self._connected_event.is_set():
+            return False
+        try:
+            info = self._client.publish(f"board/{self._config.board_id}/frame", payload=png_bytes, qos=0)
+            return info.rc == mqtt.MQTT_ERR_SUCCESS
+        except Exception as exc:
+            print(f"Failed to publish MQTT frame: {exc}")
+            return False
