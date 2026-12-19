@@ -11,10 +11,12 @@ VPS over `boards/<board_id>/scene`:
 """
 
 import base64
+import os
 import re
 import threading
 from datetime import datetime
 from io import BytesIO
+from zoneinfo import ZoneInfo
 from PIL import Image, ImageDraw
 
 from config import Fonts
@@ -101,7 +103,11 @@ def _pick_font(fonts: Fonts, font_name: str):
 
 
 def _substitute_local_clock(text: str) -> str:
-    now = datetime.now()
+    tz_name = os.getenv("TIMEZONE", "Europe/London").strip()
+    try:
+        now = datetime.now(ZoneInfo(tz_name)) if tz_name else datetime.now()
+    except Exception:
+        now = datetime.now()
     local_vars = {
         "time": now.strftime("%H:%M"),
         "time_hms": now.strftime("%H:%M:%S"),
