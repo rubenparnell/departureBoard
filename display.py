@@ -64,10 +64,12 @@ class HardwareDisplay:
         options.pwm_bits = 11
         options.gpio_slowdown = 2
         options.disable_hardware_pulsing = True
+        options.drop_privileges = False
 
-        self._matrix = RGBMatrix(options=options)
+        # Initialize GPIO before RGBMatrix so pin factories can be loaded safely
         self._button = Button(21, bounce_time=0.2)
         self._led = LED(26)
+        self._matrix = RGBMatrix(options=options)
 
     @property
     def width(self) -> int:
