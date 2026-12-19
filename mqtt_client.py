@@ -16,11 +16,13 @@ class BoardMQTTClient:
         settings_store: SettingsStore,
         messages_provider: MessagesProvider,
         update_event: threading.Event,
+        on_command=None,
     ):
         self._config = config
         self._settings_store = settings_store
         self._messages_provider = messages_provider
         self._update_event = update_event
+        self._on_command = on_command
         self._connected_event = threading.Event()
         self._client = None
 
@@ -62,6 +64,13 @@ class BoardMQTTClient:
         elif msg.topic == f"boards/{board_id}/message":
             self._messages_provider.request_refresh()
             self._update_event.set()
+
+        elif msg.topic == f"boards/{board_id}/command" and self._on_command:
+            try:
+                payload = json.loads(msg.payload.decode("utf-8"))
+                self._on_command(payload)
+            except Exception as exc:
+                print(f"Failed to handle MQTT command: {exc}")
 
     def start(self) -> None:
         client = mqtt.Client(

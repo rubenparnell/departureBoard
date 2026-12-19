@@ -1,5 +1,9 @@
 import os
 import threading
+import time
+from io import BytesIO
+import requests
+from PIL import Image
 
 from config import MODES, SettingsStore, load_config, load_fonts
 from display import create_display
@@ -45,7 +49,13 @@ class DepartureBoardApp:
             settings_store=self.settings_store,
             messages_provider=self.messages_provider,
             update_event=self.update_event,
+            on_command=self.handle_remote_command,
         )
+
+        self._last_frame_upload = 0.0
+        self._frame_upload_in_flight = False
+        self._frame_lock = threading.Lock()
+        self._frame_url = f"{self.config.dashboard_url}/api/board/{self.config.board_id}/frame"
 
         self.display.bind_button(self.cycle_mode)
 
@@ -67,6 +77,78 @@ class DepartureBoardApp:
             mode_name = pages[self._current_mode]
         print(f"Switched to mode: {mode_name}")
         self.update_event.set()
+
+    def prev_mode(self) -> None:
+        pages = self.get_active_pages()
+        with self._mode_lock:
+            self._current_mode = (self._current_mode - 1) % len(pages)
+            mode_name = pages[self._current_mode]
+        print(f"Switched to mode: {mode_name}")
+        self.update_event.set()
+
+    def set_mode(self, mode: str) -> None:
+        pages = self.get_active_pages()
+        if mode not in pages:
+            print(f"Ignoring set_mode for disabled/unknown mode: {mode!r}")
+            return
+        with self._mode_lock:
+            self._current_mode = pages.index(mode)
+        print(f"Switched to mode: {mode}")
+        self.update_event.set()
+
+    def handle_remote_command(self, payload: dict) -> None:
+        action = payload.get("action")
+        if action == "next":
+            self.cycle_mode()
+        elif action == "prev":
+            self.prev_mode()
+        elif action == "set_mode" and payload.get("mode"):
+            self.set_mode(str(payload["mode"]))
+
+    def _upload_frame_async(self, image: Image.Image, force: bool = False) -> None:
+        if not self.config.board_api_key:
+            return
+        now = time.time()
+        with self._frame_lock:
+            if self._frame_upload_in_flight:
+                return
+            if not force and (now - self._last_frame_upload) < 0.75:
+                return
+            self._frame_upload_in_flight = True
+            self._last_frame_upload = now
+
+        try:
+            buf = BytesIO()
+            image.convert("RGB").save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+        except Exception as exc:
+            print(f"Failed to encode preview frame: {exc}")
+            with self._frame_lock:
+                self._frame_upload_in_flight = False
+            return
+
+        def worker():
+            try:
+                requests.post(
+                    self._frame_url,
+                    data=png_bytes,
+                    headers={
+                        "Content-Type": "image/png",
+                        "X-API-Key": self.config.board_api_key,
+                    },
+                    timeout=3,
+                )
+            except Exception as exc:
+                print(f"Preview frame upload failed: {exc}")
+            finally:
+                with self._frame_lock:
+                    self._frame_upload_in_flight = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _present_image(self, image: Image.Image, force_upload: bool = False) -> None:
+        self.display.set_image(image)
+        self._upload_frame_async(image, force=force_upload)
 
     def _render_with_spinner(self, mode: str, render_fn, label: str = "Loading...", grace_seconds: float = 0.2):
         """
@@ -101,7 +183,7 @@ class DepartureBoardApp:
             if self.get_current_mode() != mode:
                 return None, False
             spinner = render_loading(w, h, self.fonts, label=label, frame=frame)
-            self.display.set_image(spinner)
+            self._present_image(spinner)
             frame += 1
             done.wait(timeout=0.09)
 
@@ -147,7 +229,7 @@ class DepartureBoardApp:
                 else:
                     image = render_metro(w, h, self.fonts, settings, self.metro_provider)
                 if image is not None:
-                    self.display.set_image(image)
+                    self._present_image(image, force_upload=mode_changed)
                 wait_time = 30.0
 
             elif mode == "weather":
@@ -163,7 +245,7 @@ class DepartureBoardApp:
                 else:
                     image = self.weather_views.render_forecast(w, h, self.fonts, settings)
                 if image is not None:
-                    self.display.set_image(image)
+                    self._present_image(image, force_upload=mode_changed)
                 wait_time = 30.0
 
             elif mode == "weather_graph":
@@ -179,7 +261,7 @@ class DepartureBoardApp:
                 else:
                     image = self.weather_views.render_graph(w, h, self.fonts, settings)
                 if image is not None:
-                    self.display.set_image(image)
+                    self._present_image(image, force_upload=mode_changed)
                 wait_time = 30.0
 
             elif mode == "films":
@@ -195,7 +277,7 @@ class DepartureBoardApp:
                 else:
                     image = self.films_view.render(w, h, self.fonts, scroll_offset=scroll_offset, page=page)
                 if image is not None:
-                    self.display.set_image(image)
+                    self._present_image(image, force_upload=mode_changed)
 
                 scroll_offset += 1
                 page_counter += 1
@@ -209,7 +291,7 @@ class DepartureBoardApp:
                 self.display.led_on()
                 image = render_link(w, h, self.fonts, self.config.dashboard_url, self.config.board_id)
                 if image is not None:
-                    self.display.set_image(image)
+                    self._present_image(image, force_upload=mode_changed)
                 self.update_event.wait()
                 self.update_event.clear()
                 continue
@@ -229,7 +311,7 @@ class DepartureBoardApp:
                 else:
                     image, has_more = render_messages(w, h, self.fonts, self.messages_provider, page=page)
                 if image is not None:
-                    self.display.set_image(image)
+                    self._present_image(image, force_upload=mode_changed)
 
                 page_counter += 1
                 if page_counter >= 1:
@@ -242,12 +324,13 @@ class DepartureBoardApp:
                 self.display.led_on()
                 image = render_clock(w, h, self.fonts)
                 if image is not None:
-                    self.display.set_image(image)
+                    self._present_image(image, force_upload=mode_changed)
                 wait_time = 1.0
 
             elif mode == "off":
                 self.display.clear()
                 self.display.led_off()
+                self._upload_frame_async(Image.new("RGB", (w, h), (0, 0, 0)), force=mode_changed)
                 self.update_event.wait()
                 self.update_event.clear()
                 continue

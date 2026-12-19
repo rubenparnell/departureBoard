@@ -39,6 +39,7 @@ class AppConfig:
     mqtt_username: str
     mqtt_password: str
     dashboard_url: str
+    board_api_key: str
     ap_ip: str
     mock_display: bool
 
@@ -67,6 +68,7 @@ def load_config() -> AppConfig:
         mqtt_username=os.getenv("MQTT_USERNAME", "").strip(),
         mqtt_password=os.getenv("MQTT_PASSWORD", "").strip(),
         dashboard_url=os.getenv("DASHBOARD_URL", "https://dash.rubenp.com").rstrip("/"),
+        board_api_key=os.getenv("BOARD_API_KEY", "").strip(),
         ap_ip=os.getenv("AP_IP", "192.168.4.1").strip(),
         mock_display=os.getenv("MOCK_DISPLAY", "").strip().lower() in ("1", "true", "yes"),
     )
