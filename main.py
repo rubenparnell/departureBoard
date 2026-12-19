@@ -8,60 +8,43 @@ from PIL import Image
 from config import CustomPagesStore, SettingsStore, load_config, load_fonts
 from display import create_display
 from mqtt_client import BoardMQTTClient
-from providers.messages import MessagesProvider
-from providers.metro import MetroProvider
-from providers.weather import WeatherProvider
+from scene_renderer import SceneStore, render_primitive_scene_page
 from views.common import render_loading
-from views.dynamic import DynamicView, needs_network_spinner
-from views.films import FilmsView
-from views.weather import WeatherViews
 from wifi_setup import check_wifi, start_wifi_setup_portal
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 
 class DepartureBoardApp:
+    """
+    Lightweight, generic LED matrix client.
+    All data fetching, scraping, and page logic runs centrally on the VPS and
+    pushes compiled scenes to this board via MQTT (`boards/<board_id>/scene`).
+    """
+
     def __init__(self):
         self.config = load_config()
         self.fonts = load_fonts()
         self.custom_pages_store = CustomPagesStore()
         self.settings_store = SettingsStore(extra_modes_fn=self.custom_pages_store.slugs)
+        self.scene_store = SceneStore()
         self.display = create_display(mock=self.config.mock_display)
 
         self._mode_lock = threading.Lock()
         self._current_mode = 0
         self.update_event = threading.Event()
 
-        self.metro_provider = MetroProvider()
-        self.weather_provider = WeatherProvider()
-        self.messages_provider = MessagesProvider(
-            dashboard_url=self.config.dashboard_url,
-            board_id=self.config.board_id,
-        )
-
-        self.weather_views = WeatherViews(self.weather_provider)
-        self.films_view = FilmsView()
-        self.dynamic_view = DynamicView(
-            metro_provider=self.metro_provider,
-            weather_views=self.weather_views,
-            films_view=self.films_view,
-            messages_provider=self.messages_provider,
-            dashboard_url=self.config.dashboard_url,
-        )
-
         self.mqtt_client = BoardMQTTClient(
             config=self.config,
             settings_store=self.settings_store,
-            messages_provider=self.messages_provider,
+            scene_store=self.scene_store,
+            custom_pages_store=self.custom_pages_store,
             update_event=self.update_event,
             on_command=self.handle_remote_command,
-            custom_pages_store=self.custom_pages_store,
         )
 
         self._last_frame_upload = 0.0
-        self._frame_upload_in_flight = False
         self._frame_lock = threading.Lock()
-        self._frame_url = f"{self.config.dashboard_url}/api/board/{self.config.board_id}/frame"
 
         self.display.bind_button(self.cycle_mode)
 
@@ -113,108 +96,38 @@ class DepartureBoardApp:
         elif action == "set_mode" and payload.get("mode"):
             self.set_mode(str(payload["mode"]))
 
-    def _upload_frame_async(self, image: Image.Image, force: bool = False) -> None:
+    def _upload_live_primitive_frame(self, image: Image.Image, force: bool = False) -> None:
+        """Keep the web Live Preview synced during local animations (clock / scrolling text)."""
         now = time.time()
         with self._frame_lock:
-            if self._frame_upload_in_flight:
+            if not force and (now - self._last_frame_upload) < 1.0:
                 return
-            if not force and (now - self._last_frame_upload) < 0.75:
-                return
-            self._frame_upload_in_flight = True
             self._last_frame_upload = now
-
         try:
             buf = BytesIO()
             image.convert("RGB").save(buf, format="PNG")
-            png_bytes = buf.getvalue()
+            self.mqtt_client.publish_frame(buf.getvalue())
+        except Exception:
+            pass
+
+    def _fetch_scene_http_fallback(self, mode: str) -> None:
+        url = f"{self.config.dashboard_url}/api/board/{self.config.board_id}/scene"
+        try:
+            res = requests.get(url, params={"mode": mode}, timeout=5)
+            if res.ok:
+                self.scene_store.set_scene(res.json())
+                self.update_event.set()
         except Exception as exc:
-            print(f"Failed to encode preview frame: {exc}")
-            with self._frame_lock:
-                self._frame_upload_in_flight = False
-            return
-
-        # Fast path: publish directly over the existing persistent MQTT TLS connection
-        if self.mqtt_client.publish_frame(png_bytes):
-            with self._frame_lock:
-                self._frame_upload_in_flight = False
-            return
-
-        # Fallback: HTTP POST only if MQTT is unavailable and BOARD_API_KEY is configured
-        if not self.config.board_api_key:
-            with self._frame_lock:
-                self._frame_upload_in_flight = False
-            return
-
-        def worker():
-            try:
-                requests.post(
-                    self._frame_url,
-                    data=png_bytes,
-                    headers={
-                        "Content-Type": "image/png",
-                        "X-API-Key": self.config.board_api_key,
-                    },
-                    timeout=3,
-                )
-            except Exception as exc:
-                print(f"Preview frame HTTP fallback failed: {exc}")
-            finally:
-                with self._frame_lock:
-                    self._frame_upload_in_flight = False
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _present_image(self, image: Image.Image, force_upload: bool = False) -> None:
-        self.display.set_image(image)
-        self._upload_frame_async(image, force=force_upload)
-
-    def _render_with_spinner(self, mode: str, render_fn, label: str = "Loading...", grace_seconds: float = 0.2):
-        """
-        Run a potentially blocking render_fn in a worker thread. If it takes longer
-        than grace_seconds, animate a loading spinner on the matrix until it finishes
-        or the user switches modes.
-        """
-        done = threading.Event()
-        result: dict = {"value": None, "error": None}
-
-        def worker():
-            try:
-                result["value"] = render_fn()
-            except Exception as exc:
-                result["error"] = exc
-            finally:
-                done.set()
-
-        threading.Thread(target=worker, daemon=True).start()
-
-        if done.wait(timeout=grace_seconds):
-            if result["error"]:
-                print(f"Render error in {mode}: {result['error']}")
-                return None, False
-            return result["value"], True
-
-        w, h = self.display.width, self.display.height
-        frame = 0
-        while not done.is_set():
-            if self.get_current_mode() != mode:
-                return None, False
-            spinner = render_loading(w, h, self.fonts, label=label, frame=frame)
-            self._present_image(spinner)
-            frame += 1
-            done.wait(timeout=0.09)
-
-        if self.get_current_mode() != mode:
-            return None, False
-        if result["error"]:
-            print(f"Render error in {mode}: {result['error']}")
-            return None, False
-        return result["value"], True
+            print(f"HTTP scene fallback failed for {mode}: {exc}")
 
     def show_board(self) -> None:
         scroll_offset = 0
-        page_counter = 0
-        page = 0
+        tick_counter = 0
+        page_idx = 0
         previous_mode = None
+        spinner_frame = 0
+        waiting_since = 0.0
+        http_fallback_requested = False
 
         while True:
             mode = self.get_current_mode()
@@ -224,63 +137,74 @@ class DepartureBoardApp:
                 self.mqtt_client.publish_status(mode)
                 previous_mode = mode
                 scroll_offset = 0
-                page_counter = 0
-                page = 0
+                tick_counter = 0
+                page_idx = 0
+                spinner_frame = 0
+                waiting_since = time.time()
+                http_fallback_requested = False
 
-            settings = self.settings_store.get()
             w, h = self.display.width, self.display.height
-            page_def = self.custom_pages_store.get_by_slug(mode)
-
-            # Screen-off blueprint (e.g. 'off' page managed from VPS)
-            if page_def and page_def.get("screen_off"):
+            page_meta = self.custom_pages_store.get_by_slug(mode) or {}
+            if page_meta.get("screen_off"):
                 self.display.clear()
                 self.display.led_off()
-                self._upload_frame_async(Image.new("RGB", (w, h), (0, 0, 0)), force=mode_changed)
                 self.update_event.wait()
                 self.update_event.clear()
                 continue
 
-            self.display.brightness = int((page_def or {}).get("brightness", 100))
+            scene, frames = self.scene_store.get_scene(mode)
+
+            # While waiting for the VPS to push this page's scene, show spinner
+            if scene is None:
+                self.display.brightness = 100
+                self.display.led_on()
+                elapsed = time.time() - waiting_since
+                if elapsed >= 0.15:
+                    short_label = str(page_meta.get("label", mode))[:10]
+                    spinner = render_loading(w, h, self.fonts, label=f"Loading {short_label}...", frame=spinner_frame)
+                    self.display.set_image(spinner)
+                    spinner_frame += 1
+                if elapsed >= 1.5 and not http_fallback_requested:
+                    http_fallback_requested = True
+                    threading.Thread(target=self._fetch_scene_http_fallback, args=(mode,), daemon=True).start()
+                if self.update_event.wait(0.09):
+                    self.update_event.clear()
+                continue
+
+            kind = scene.get("kind")
+            if kind == "off":
+                self.display.clear()
+                self.display.led_off()
+                self.update_event.wait()
+                self.update_event.clear()
+                continue
+
+            self.display.brightness = int(scene.get("brightness", page_meta.get("brightness", 100)))
             self.display.led_on()
 
-            do_render = lambda: self.dynamic_view.render_with_meta(
-                w,
-                h,
-                self.fonts,
-                page_def,
-                settings,
-                self.config.board_id,
-                scroll_offset=scroll_offset,
-                page=page,
-            )
+            if kind == "frames" and frames:
+                current_frame = frames[page_idx % len(frames)]
+                self.display.set_image(current_frame)
+                page_idx = (page_idx + 1) % len(frames)
+                wait_time = float(scene.get("interval", 15.0))
 
-            if mode_changed and needs_network_spinner(page_def):
-                label_short = (page_def or {}).get("label", mode)[:10]
-                rendered, ok = self._render_with_spinner(mode, do_render, label=f"Loading {label_short}...")
-                if not ok or rendered is None:
-                    continue
-                image, meta = rendered
-            else:
-                image, meta = do_render()
+            elif kind == "primitives":
+                pages = scene.get("pages") or [[]]
+                active_elements = pages[page_idx % len(pages)]
+                img = render_primitive_scene_page(w, h, self.fonts, active_elements, scroll_offset=scroll_offset)
+                self.display.set_image(img)
+                self._upload_live_primitive_frame(img, force=mode_changed)
 
-            if image is not None:
-                self._present_image(image, force_upload=mode_changed)
-
-            if meta.get("animating"):
                 scroll_offset += 1
-                page_counter += 1
-                if page_counter >= 400:
-                    page_counter = 0
-                    page += 1
-                wait_time = 0.08
-            elif meta.get("paginated"):
-                page_counter += 1
-                if page_counter >= 1:
-                    page_counter = 0
-                    page = page + 1 if meta.get("has_more") else 0
-                wait_time = float((page_def or {}).get("refresh_seconds", 15))
+                tick_counter += 1
+                page_ticks = int(scene.get("page_ticks", 0))
+                if page_ticks > 0 and tick_counter >= page_ticks:
+                    tick_counter = 0
+                    page_idx = (page_idx + 1) % len(pages)
+                wait_time = float(scene.get("tick", 1.0))
+
             else:
-                wait_time = float((page_def or {}).get("refresh_seconds", 30))
+                wait_time = 5.0
 
             if self.update_event.wait(wait_time):
                 self.update_event.clear()
@@ -301,7 +225,6 @@ class DepartureBoardApp:
             return
 
         print("Wi-Fi connected.")
-        self.metro_provider.fetch_stations()
         self._fetch_initial_manifest()
 
         self.mqtt_client.start()

@@ -3,28 +3,28 @@ import ssl
 import threading
 import paho.mqtt.client as mqtt
 
-from config import AppConfig, SettingsStore
-from providers.messages import MessagesProvider
+from config import AppConfig, CustomPagesStore, SettingsStore
+from scene_renderer import SceneStore
 
 
 class BoardMQTTClient:
-    """Background MQTT client with automatic reconnect and safe status publishing."""
+    """Background MQTT client receiving settings, commands, manifest, and rendered scenes from VPS."""
 
     def __init__(
         self,
         config: AppConfig,
         settings_store: SettingsStore,
-        messages_provider: MessagesProvider,
+        scene_store: SceneStore,
+        custom_pages_store: CustomPagesStore,
         update_event: threading.Event,
         on_command=None,
-        custom_pages_store=None,
     ):
         self._config = config
         self._settings_store = settings_store
-        self._messages_provider = messages_provider
+        self._scene_store = scene_store
+        self._custom_pages_store = custom_pages_store
         self._update_event = update_event
         self._on_command = on_command
-        self._custom_pages_store = custom_pages_store
         self._connected_event = threading.Event()
         self._client = None
 
@@ -34,6 +34,7 @@ class BoardMQTTClient:
             client.subscribe(f"boards/{self._config.board_id}/#")
             client.subscribe("pages/manifest")
             self._connected_event.set()
+            self._update_event.set()
         else:
             print(f"MQTT connection failed with result code {rc}")
 
@@ -43,10 +44,18 @@ class BoardMQTTClient:
             print(f"Unexpected MQTT disconnect (rc={rc}); paho-mqtt will reconnect automatically.")
 
     def _on_message(self, client, userdata, msg):
-        print(f"MQTT message received on topic {msg.topic}")
         board_id = self._config.board_id
 
-        if msg.topic == f"boards/{board_id}/settings":
+        if msg.topic == f"boards/{board_id}/scene":
+            try:
+                payload = json.loads(msg.payload.decode("utf-8"))
+                updated_mode = self._scene_store.set_scene(payload)
+                if updated_mode:
+                    self._update_event.set()
+            except Exception as exc:
+                print(f"Failed to apply MQTT scene: {exc}")
+
+        elif msg.topic == f"boards/{board_id}/settings":
             try:
                 payload = json.loads(msg.payload.decode("utf-8"))
                 self._settings_store.update(
@@ -64,10 +73,6 @@ class BoardMQTTClient:
             except Exception as exc:
                 print(f"Failed to apply MQTT settings: {exc}")
 
-        elif msg.topic == f"boards/{board_id}/message":
-            self._messages_provider.request_refresh()
-            self._update_event.set()
-
         elif msg.topic == f"boards/{board_id}/command" and self._on_command:
             try:
                 payload = json.loads(msg.payload.decode("utf-8"))
@@ -75,7 +80,7 @@ class BoardMQTTClient:
             except Exception as exc:
                 print(f"Failed to handle MQTT command: {exc}")
 
-        elif msg.topic == "pages/manifest" and self._custom_pages_store is not None:
+        elif msg.topic == "pages/manifest":
             try:
                 payload = json.loads(msg.payload.decode("utf-8"))
                 self._custom_pages_store.replace_manifest(payload)
@@ -117,7 +122,6 @@ class BoardMQTTClient:
             print(f"Failed to publish MQTT status: {exc}")
 
     def publish_frame(self, png_bytes: bytes) -> bool:
-        """Publish a tiny PNG frame over the already-open MQTT TLS connection."""
         if not self._client or not self._connected_event.is_set():
             return False
         try:

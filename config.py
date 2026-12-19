@@ -11,7 +11,6 @@ from default_pages import DEFAULT_PAGE_BLUEPRINTS, get_default_manifest
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 CUSTOM_PAGES_FILE = os.path.join(BASE_DIR, "custom_pages.json")
-WEATHER_ICONS_FILE = os.path.join(BASE_DIR, "weather_icons.json")
 
 MODES = [p["slug"] for p in DEFAULT_PAGE_BLUEPRINTS]
 
