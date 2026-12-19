@@ -5,19 +5,15 @@ from io import BytesIO
 import requests
 from PIL import Image
 
-from config import CustomPagesStore, MODES, SettingsStore, load_config, load_fonts
+from config import CustomPagesStore, SettingsStore, load_config, load_fonts
 from display import create_display
 from mqtt_client import BoardMQTTClient
 from providers.messages import MessagesProvider
 from providers.metro import MetroProvider
 from providers.weather import WeatherProvider
-from views.clock import render_clock
 from views.common import render_loading
-from views.dynamic import DynamicView
+from views.dynamic import DynamicView, needs_network_spinner
 from views.films import FilmsView
-from views.link import render_link
-from views.messages import render_messages
-from views.metro import render_metro
 from views.weather import WeatherViews
 from wifi_setup import check_wifi, start_wifi_setup_portal
 
@@ -45,7 +41,13 @@ class DepartureBoardApp:
 
         self.weather_views = WeatherViews(self.weather_provider)
         self.films_view = FilmsView()
-        self.dynamic_view = DynamicView()
+        self.dynamic_view = DynamicView(
+            metro_provider=self.metro_provider,
+            weather_views=self.weather_views,
+            films_view=self.films_view,
+            messages_provider=self.messages_provider,
+            dashboard_url=self.config.dashboard_url,
+        )
 
         self.mqtt_client = BoardMQTTClient(
             config=self.config,
@@ -64,8 +66,10 @@ class DepartureBoardApp:
         self.display.bind_button(self.cycle_mode)
 
     def get_active_pages(self) -> list[str]:
-        pages = self.settings_store.get().get("pages") or MODES
-        return pages if pages else list(MODES)
+        available = self.custom_pages_store.slugs()
+        configured = self.settings_store.get().get("pages") or []
+        valid = [p for p in configured if p in available]
+        return valid or self.custom_pages_store.ordered_default_slugs()
 
     def get_current_mode(self) -> str:
         pages = self.get_active_pages()
@@ -181,10 +185,8 @@ class DepartureBoardApp:
             finally:
                 done.set()
 
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
+        threading.Thread(target=worker, daemon=True).start()
 
-        # Fast/cached renders finish within grace_seconds without flashing a spinner
         if done.wait(timeout=grace_seconds):
             if result["error"]:
                 print(f"Render error in {mode}: {result['error']}")
@@ -215,7 +217,6 @@ class DepartureBoardApp:
         previous_mode = None
 
         while True:
-            self.display.brightness = 100
             mode = self.get_current_mode()
             mode_changed = mode != previous_mode
 
@@ -228,120 +229,10 @@ class DepartureBoardApp:
 
             settings = self.settings_store.get()
             w, h = self.display.width, self.display.height
-            wait_time = 30.0
+            page_def = self.custom_pages_store.get_by_slug(mode)
 
-            if mode == "metro":
-                self.display.led_on()
-                if mode_changed:
-                    image, ok = self._render_with_spinner(
-                        mode,
-                        lambda: render_metro(w, h, self.fonts, settings, self.metro_provider),
-                        label="Loading metro...",
-                    )
-                    if not ok:
-                        continue
-                else:
-                    image = render_metro(w, h, self.fonts, settings, self.metro_provider)
-                if image is not None:
-                    self._present_image(image, force_upload=mode_changed)
-                wait_time = 30.0
-
-            elif mode == "weather":
-                self.display.led_on()
-                if mode_changed:
-                    image, ok = self._render_with_spinner(
-                        mode,
-                        lambda: self.weather_views.render_forecast(w, h, self.fonts, settings),
-                        label="Loading weather...",
-                    )
-                    if not ok:
-                        continue
-                else:
-                    image = self.weather_views.render_forecast(w, h, self.fonts, settings)
-                if image is not None:
-                    self._present_image(image, force_upload=mode_changed)
-                wait_time = 30.0
-
-            elif mode == "weather_graph":
-                self.display.led_on()
-                if mode_changed:
-                    image, ok = self._render_with_spinner(
-                        mode,
-                        lambda: self.weather_views.render_graph(w, h, self.fonts, settings),
-                        label="Loading graph...",
-                    )
-                    if not ok:
-                        continue
-                else:
-                    image = self.weather_views.render_graph(w, h, self.fonts, settings)
-                if image is not None:
-                    self._present_image(image, force_upload=mode_changed)
-                wait_time = 30.0
-
-            elif mode == "films":
-                self.display.led_on()
-                if mode_changed:
-                    image, ok = self._render_with_spinner(
-                        mode,
-                        lambda: self.films_view.render(w, h, self.fonts, scroll_offset=scroll_offset, page=page),
-                        label="Loading films...",
-                    )
-                    if not ok:
-                        continue
-                else:
-                    image = self.films_view.render(w, h, self.fonts, scroll_offset=scroll_offset, page=page)
-                if image is not None:
-                    self._present_image(image, force_upload=mode_changed)
-
-                scroll_offset += 1
-                page_counter += 1
-                if page_counter >= 400:
-                    page_counter = 0
-                    page += 1
-                wait_time = 0.08
-
-            elif mode == "link":
-                self.display.brightness = 75
-                self.display.led_on()
-                image = render_link(w, h, self.fonts, self.config.dashboard_url, self.config.board_id)
-                if image is not None:
-                    self._present_image(image, force_upload=mode_changed)
-                self.update_event.wait()
-                self.update_event.clear()
-                continue
-
-            elif mode == "messages":
-                self.display.brightness = 100
-                self.display.led_on()
-                if mode_changed:
-                    rendered, ok = self._render_with_spinner(
-                        mode,
-                        lambda: render_messages(w, h, self.fonts, self.messages_provider, page=page),
-                        label="Loading msgs...",
-                    )
-                    if not ok or rendered is None:
-                        continue
-                    image, has_more = rendered
-                else:
-                    image, has_more = render_messages(w, h, self.fonts, self.messages_provider, page=page)
-                if image is not None:
-                    self._present_image(image, force_upload=mode_changed)
-
-                page_counter += 1
-                if page_counter >= 1:
-                    page_counter = 0
-                    page = page + 1 if has_more else 0
-                wait_time = 15.0
-
-            elif mode == "clock":
-                self.display.brightness = 80
-                self.display.led_on()
-                image = render_clock(w, h, self.fonts)
-                if image is not None:
-                    self._present_image(image, force_upload=mode_changed)
-                wait_time = 1.0
-
-            elif mode == "off":
+            # Screen-off blueprint (e.g. 'off' page managed from VPS)
+            if page_def and page_def.get("screen_off"):
                 self.display.clear()
                 self.display.led_off()
                 self._upload_frame_async(Image.new("RGB", (w, h), (0, 0, 0)), force=mode_changed)
@@ -349,27 +240,47 @@ class DepartureBoardApp:
                 self.update_event.clear()
                 continue
 
+            self.display.brightness = int((page_def or {}).get("brightness", 100))
+            self.display.led_on()
+
+            do_render = lambda: self.dynamic_view.render_with_meta(
+                w,
+                h,
+                self.fonts,
+                page_def,
+                settings,
+                self.config.board_id,
+                scroll_offset=scroll_offset,
+                page=page,
+            )
+
+            if mode_changed and needs_network_spinner(page_def):
+                label_short = (page_def or {}).get("label", mode)[:10]
+                rendered, ok = self._render_with_spinner(mode, do_render, label=f"Loading {label_short}...")
+                if not ok or rendered is None:
+                    continue
+                image, meta = rendered
             else:
-                # Admin-created custom JSON page blueprint
-                custom_page = self.custom_pages_store.get_by_slug(mode)
-                self.display.led_on()
-                if mode_changed:
-                    image, ok = self._render_with_spinner(
-                        mode,
-                        lambda: self.dynamic_view.render(
-                            w, h, self.fonts, custom_page, settings, self.config.board_id
-                        ),
-                        label="Loading page...",
-                    )
-                    if not ok:
-                        continue
-                else:
-                    image = self.dynamic_view.render(
-                        w, h, self.fonts, custom_page, settings, self.config.board_id
-                    )
-                if image is not None:
-                    self._present_image(image, force_upload=mode_changed)
-                wait_time = float((custom_page or {}).get("refresh_seconds", 60))
+                image, meta = do_render()
+
+            if image is not None:
+                self._present_image(image, force_upload=mode_changed)
+
+            if meta.get("animating"):
+                scroll_offset += 1
+                page_counter += 1
+                if page_counter >= 400:
+                    page_counter = 0
+                    page += 1
+                wait_time = 0.08
+            elif meta.get("paginated"):
+                page_counter += 1
+                if page_counter >= 1:
+                    page_counter = 0
+                    page = page + 1 if meta.get("has_more") else 0
+                wait_time = float((page_def or {}).get("refresh_seconds", 15))
+            else:
+                wait_time = float((page_def or {}).get("refresh_seconds", 30))
 
             if self.update_event.wait(wait_time):
                 self.update_event.clear()
@@ -381,7 +292,7 @@ class DepartureBoardApp:
             res.raise_for_status()
             self.custom_pages_store.replace_manifest(res.json())
         except Exception as exc:
-            print(f"Could not fetch initial pages manifest (using local cache): {exc}")
+            print(f"Could not fetch initial pages manifest (using local cache/defaults): {exc}")
 
     def run(self) -> None:
         if not self.config.mock_display and not check_wifi():

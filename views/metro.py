@@ -3,7 +3,7 @@ from config import Fonts, PRIMARY_COLOUR, SECONDARY_COLOUR
 from providers.metro import MetroProvider
 
 
-def _draw_platform_section(
+def draw_platform_section(
     draw: ImageDraw.ImageDraw,
     width: int,
     start_y: int,
@@ -11,15 +11,16 @@ def _draw_platform_section(
     platform: str,
     trains: list[dict],
     fonts: Fonts,
+    offset_x: int = 0,
 ) -> None:
     y = start_y
-    draw.text((1, y), f"{station_name}: {platform}", font=fonts.small, fill=SECONDARY_COLOUR)
+    draw.text((offset_x + 1, y), f"{station_name}: {platform}", font=fonts.small, fill=SECONDARY_COLOUR)
     y += fonts.small_height
 
     if not trains:
         y += 2
         for line in ("There are no services", "from this platform"):
-            x = int(width / 2 - (len(line) * 4 / 2))
+            x = offset_x + int(width / 2 - (len(line) * 4 / 2))
             draw.text((x, y), line, font=fonts.small, fill=PRIMARY_COLOUR)
             y += fonts.small_height + 1
         return
@@ -31,15 +32,19 @@ def _draw_platform_section(
         if is_long and i == 0:
             y += 1
 
-        draw.text((1, y), destination, font=display_font, fill=PRIMARY_COLOUR)
+        draw.text((offset_x + 1, y), destination, font=display_font, fill=PRIMARY_COLOUR)
 
         due = str(train.get("dueIn", ""))
         if due in ("0", "-1"):
             due = "Due"
 
         due_y = y - 1 if is_long else y
-        draw.text((width - 5 * len(due), due_y), due, font=fonts.regular, fill=PRIMARY_COLOUR)
+        draw.text((offset_x + width - 5 * len(due), due_y), due, font=fonts.regular, fill=PRIMARY_COLOUR)
         y += fonts.regular_size
+
+
+# Backward-compatible alias
+_draw_platform_section = draw_platform_section
 
 
 def render_metro(width: int, height: int, fonts: Fonts, settings: dict, metro: MetroProvider) -> Image.Image:

@@ -6,12 +6,14 @@ from dataclasses import dataclass
 from dotenv import load_dotenv
 from PIL import ImageFont
 
+from default_pages import DEFAULT_PAGE_BLUEPRINTS, get_default_manifest
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 CUSTOM_PAGES_FILE = os.path.join(BASE_DIR, "custom_pages.json")
 WEATHER_ICONS_FILE = os.path.join(BASE_DIR, "weather_icons.json")
 
-MODES = ["clock", "messages", "metro", "weather", "weather_graph", "films", "link", "off"]
+MODES = [p["slug"] for p in DEFAULT_PAGE_BLUEPRINTS]
 
 DEFAULT_SETTINGS = {
     "station1": "TYN",
@@ -136,7 +138,7 @@ def _parse_pages(value, extra_valid: set[str] | None = None) -> list[str]:
 
 
 class CustomPagesStore:
-    """Thread-safe store for admin-published JSON custom page definitions."""
+    """Thread-safe store for VPS-published JSON page blueprints (all board pages)."""
 
     def __init__(self, path: str = CUSTOM_PAGES_FILE):
         self._path = path
@@ -145,15 +147,15 @@ class CustomPagesStore:
 
     def _load_or_init(self) -> dict:
         if not os.path.exists(self._path):
-            return {"version": 0, "pages": []}
+            return get_default_manifest()
         try:
             with open(self._path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get("pages"), list):
+            if isinstance(data, dict) and isinstance(data.get("pages"), list) and data["pages"]:
                 return {"version": int(data.get("version", 0)), "pages": data["pages"]}
         except Exception as exc:
             print(f"Failed to read {self._path}: {exc}")
-        return {"version": 0, "pages": []}
+        return get_default_manifest()
 
     def _write_atomic(self, data: dict) -> None:
         directory = os.path.dirname(self._path) or "."
@@ -195,6 +197,12 @@ class CustomPagesStore:
     def slugs(self) -> set[str]:
         with self._lock:
             return {p["slug"] for p in self._manifest.get("pages", []) if p.get("slug")}
+
+    def ordered_default_slugs(self) -> list[str]:
+        with self._lock:
+            pages = self._manifest.get("pages", [])
+            defaults = [p["slug"] for p in pages if p.get("slug") and p.get("default", False)]
+            return defaults or [p["slug"] for p in pages if p.get("slug")] or list(MODES)
 
 
 class SettingsStore:
