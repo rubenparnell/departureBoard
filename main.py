@@ -49,14 +49,22 @@ class DepartureBoardApp:
 
         self.display.bind_button(self.cycle_mode)
 
+    def get_active_pages(self) -> list[str]:
+        pages = self.settings_store.get().get("pages") or MODES
+        return pages if pages else list(MODES)
+
     def get_current_mode(self) -> str:
+        pages = self.get_active_pages()
         with self._mode_lock:
-            return MODES[self._current_mode]
+            if self._current_mode >= len(pages):
+                self._current_mode = 0
+            return pages[self._current_mode]
 
     def cycle_mode(self) -> None:
+        pages = self.get_active_pages()
         with self._mode_lock:
-            self._current_mode = (self._current_mode + 1) % len(MODES)
-            mode_name = MODES[self._current_mode]
+            self._current_mode = (self._current_mode + 1) % len(pages)
+            mode_name = pages[self._current_mode]
         print(f"Switched to mode: {mode_name}")
         self.update_event.set()
 

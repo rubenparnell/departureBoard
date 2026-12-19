@@ -20,6 +20,7 @@ DEFAULT_SETTINGS = {
     "lat": 0.0,
     "lon": 0.0,
     "forecast_hours": [9, 12, 15, 18],
+    "pages": list(MODES),
 }
 
 # Colours
@@ -117,6 +118,17 @@ def _parse_forecast_hours(value) -> list[int]:
     return list(DEFAULT_SETTINGS["forecast_hours"])
 
 
+def _parse_pages(value) -> list[str]:
+    if not isinstance(value, list):
+        return list(MODES)
+    parsed: list[str] = []
+    for item in value:
+        mode = str(item).strip()
+        if mode in MODES and mode not in parsed:
+            parsed.append(mode)
+    return parsed or list(MODES)
+
+
 class SettingsStore:
     """Thread-safe wrapper around settings.json with atomic disk writes."""
 
@@ -135,6 +147,7 @@ class SettingsStore:
             merged = dict(DEFAULT_SETTINGS)
             merged.update(data)
             merged["forecast_hours"] = _parse_forecast_hours(merged.get("forecast_hours"))
+            merged["pages"] = _parse_pages(merged.get("pages"))
             return merged
         except Exception as exc:
             print(f"Failed to read {self._path}, resetting to defaults: {exc}")
@@ -175,6 +188,9 @@ class SettingsStore:
 
             if "forecast_hours" in kwargs and kwargs["forecast_hours"] is not None:
                 updated["forecast_hours"] = _parse_forecast_hours(kwargs["forecast_hours"])
+
+            if "pages" in kwargs and kwargs["pages"] is not None:
+                updated["pages"] = _parse_pages(kwargs["pages"])
 
             self._write_atomic(updated)
             self._settings = updated
