@@ -111,7 +111,14 @@ def _substitute_local_clock(text: str) -> str:
     local_vars = {
         "time": now.strftime("%H:%M"),
         "time_hms": now.strftime("%H:%M:%S"),
+        "hour": now.strftime("%H"),
+        "minute": now.strftime("%M"),
+        "second": now.strftime("%S"),
         "date": now.strftime("%a %d %b"),
+        "day_name": now.strftime("%a"),
+        "day": now.strftime("%d"),
+        "month": now.strftime("%b"),
+        "year": now.strftime("%Y"),
     }
     return _VAR_RE.sub(lambda m: local_vars.get(m.group(1), ""), str(text or ""))
 
